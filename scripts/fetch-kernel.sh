@@ -87,31 +87,43 @@ if [ -n "${REF:-}" ]; then
   PATTERN="kernel-${ARCH}-${REF}-${VARIANT}"
 fi
 
-# run-id 指定但沒給 ref：用一次輕量 gh api 查出該 run 的實際 artifact 名稱（含 ref），
-# 本機已有就重用，避免每次切 run-id 都重抓 298MB。
-if [ "$FORCE" != "1" ] && [ -z "${REF:-}" ]; then
+# run-id 指定但沒給 ref：用一次輕量 gh api 查出該 run 的實際 artifact 名稱（含 ref）。
+# 名稱解析一律執行（--force 也要，才能精準清理/定位）；只有「重用快取」受 --force 控制。
+NAME=""
+if [ -z "${REF:-}" ]; then
   NAME="$(gh api "repos/{owner}/{repo}/actions/runs/$RUN_ID/artifacts" \
     --jq '.artifacts[].name' 2>/dev/null | grep -E "^kernel-${ARCH}-.*-${VARIANT}$" | head -1 || true)"
-  [ -n "$NAME" ] && reuse_if_exists "$DEST/$NAME" || true
-  [ -n "$NAME" ] && PATTERN="$NAME"   # 收斂成確切名稱，下載/清理更精準
+  if [ -n "$NAME" ]; then
+    if [ "$FORCE" != "1" ]; then
+      reuse_if_exists "$DEST/$NAME" || true
+    fi
+    PATTERN="$NAME"   # 收斂成確切名稱，下載/清理更精準
+  fi
 fi
 
-# 走到這裡代表要實際下載。清掉殘留/不完整的目標目錄，否則 gh run download
-# 會因檔案已存在而失敗 (error extracting ...: file exists)。
+# 走到這裡代表要實際下載。只清掉「確切」的目標目錄（殘留/不完整），否則 gh run download
+# 會因檔案已存在而失敗。解析不出確切名稱時不做任何萬用字元刪除，避免誤刪其他 kernel。
 if [ -n "${REF:-}" ]; then
-  rm -rf "$DEST/kernel-${ARCH}-${REF}-${VARIANT}" 2>/dev/null || true
-elif [ -n "${NAME:-}" ]; then
-  rm -rf "$DEST/$NAME" 2>/dev/null || true
+  rm -rf "${DEST:?}/kernel-${ARCH}-${REF}-${VARIANT}" 2>/dev/null || true
+elif [ -n "$NAME" ]; then
+  rm -rf "${DEST:?}/$NAME" 2>/dev/null || true
 else
-  find "$DEST" -maxdepth 1 -type d -name "kernel-${ARCH}-*-${VARIANT}" \
-    -exec rm -rf {} + 2>/dev/null || true
+  echo "警告: 無法解析 run $RUN_ID 的確切 artifact 名稱，不清理任何本機目錄" >&2
 fi
 
 echo "==> 下載 artifact 比對樣式: $PATTERN（大檔如 vmlinux 可能需要一些時間）" >&2
 gh run download "$RUN_ID" --pattern "$PATTERN" --dir "$DEST" >&2
 
 # 找出下載到的目錄（gh 會以 artifact 名建子目錄）
-ARTDIR="$(find "$DEST" -maxdepth 1 -type d -name "kernel-${ARCH}-*-${VARIANT}" | head -1)"
+case "$PATTERN" in
+  *[\*\?\[]*)
+    # 含萬用字元：依修改時間挑最新的一個
+    ARTDIR="$(find "$DEST" -maxdepth 1 -type d -name "$PATTERN" -printf '%T@ %p\n' \
+      | sort -rn | head -1 | cut -d' ' -f2-)" ;;
+  *)
+    ARTDIR=""
+    [ -d "$DEST/$PATTERN" ] && ARTDIR="$DEST/$PATTERN" ;;
+esac
 [ -n "$ARTDIR" ] || { echo "下載後找不到符合的 artifact 目錄（pattern: $PATTERN）" >&2; exit 1; }
 
 echo "==> 下載完成: $ARTDIR" >&2
