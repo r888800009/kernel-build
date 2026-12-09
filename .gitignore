@@ -8,3 +8,4 @@
 *.ko
 vmlinux
 System.map
+__pycache__/

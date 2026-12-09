@@ -91,10 +91,8 @@ EOF
 
 sudo sed -i '/^root:/ s#^root:[^:]*:#root::#' "$CHROOT/etc/shadow"  # root 空密碼
 
-# serial 自動登入帳號完全由 kernel cmdline 的 login=<user> 決定（run-qemu.sh
-# 的 --root / --user <名稱> 會設定它）。getty 直接呼叫這支 wrapper：開機當下
-# 讀 /proc/cmdline，若指定的非 root 帳號不存在就「當場建立」（空密碼、sudo 群組），
-# 因此用參數切任何帳號都免重建 image、也不需環境變數。
+# serial 自動登入帳號由 kernel cmdline 的 login=<user> 決定；wrapper 開機時讀 /proc/cmdline，
+# 非 root 帳號不存在就當場建立（空密碼、sudo 群組），換帳號免重建 image。
 sudo install -d -m755 "$CHROOT/usr/local/sbin"
 sudo tee "$CHROOT/usr/local/sbin/autologin-getty" >/dev/null <<'EOF'
 #!/bin/sh
@@ -112,24 +110,54 @@ exec /sbin/agetty --autologin "$u" --noclear "$1" 115200 linux
 EOF
 sudo chmod +x "$CHROOT/usr/local/sbin/autologin-getty"
 
-sudo mkdir -p "$CHROOT/etc/systemd/system/serial-getty@ttyS0.service.d"
-sudo tee "$CHROOT/etc/systemd/system/serial-getty@ttyS0.service.d/override.conf" >/dev/null <<'EOF'
+# serial 自動登入：不綁 .device 的自訂服務，不必等 udev 點亮 dev-ttyS0.device
+sudo tee "$CHROOT/etc/systemd/system/console-autologin.service" >/dev/null <<'EOF'
+[Unit]
+Description=Autologin console on ttyS0 (no udev device dependency)
+After=systemd-user-sessions.service
 [Service]
-ExecStart=
-ExecStart=-/usr/local/sbin/autologin-getty %I
+ExecStart=/usr/local/sbin/autologin-getty ttyS0
+Type=idle
+Restart=always
+UtmpIdentifier=ttyS0
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=tty
+[Install]
+WantedBy=multi-user.target
 EOF
+# 遮蔽 generator 由 console=ttyS0 自動生出的 serial-getty@ttyS0（它綁 dev-ttyS0.device）
+sudo ln -sf /dev/null "$CHROOT/etc/systemd/system/serial-getty@ttyS0.service"
 
 # 網路：直接用 QEMU slirp（user-net）的固定位址設定介面，不依賴 networkd/DHCP。
 # slirp 固定給：IP 10.0.2.15/24、gateway 10.0.2.2、DNS 10.0.2.3。
-# 這樣最確定；run-qemu.sh 一律使用 user-net，所以位址固定。
 sudo tee "$CHROOT/usr/local/sbin/qemu-net" >/dev/null <<'EOF'
 #!/bin/sh
-# 把第一個非 lo 介面以 slirp 固定位址帶起來
-iface=$(ip -o link show 2>/dev/null | awk -F': ' '$2!="lo"{print $2; exit}')
-[ -n "$iface" ] || exit 0
+# 選出 QEMU 真正接 slirp 的那張實體 NIC，設固定位址。
+# 不能取第一個非 lo 介面：廣譜 config 的 bond0/dummy0 等虛擬介面會排在 eth0 前面。
+pick_nic() {
+  # 1) 明確挑 QEMU 用的 NIC 驅動：x86=e1000；arm64/riscv=virtio-net
+  for d in /sys/class/net/*; do
+    [ "${d##*/}" = lo ] && continue
+    case "$(basename "$(readlink "$d/device/driver" 2>/dev/null)" 2>/dev/null)" in
+      e1000|e1000e|igb|virtio_net) echo "${d##*/}"; return ;;
+    esac
+  done
+  # 2) fallback：第一個「有實體 device、非無線」的乙太介面（排除 bond/dummy/tunnel/wlan）
+  for d in /sys/class/net/*; do
+    [ "${d##*/}" = lo ] && continue
+    [ -e "$d/device" ] || continue
+    [ -e "$d/phy80211" ] && continue
+    [ "$(cat "$d/type" 2>/dev/null)" = 1 ] && { echo "${d##*/}"; return; }
+  done
+  echo eth0
+}
+iface=$(pick_nic)
 ip link set "$iface" up
 ip addr show dev "$iface" | grep -q 'inet ' || ip addr add 10.0.2.15/24 dev "$iface"
-ip route replace default via 10.0.2.2
+ip route replace default via 10.0.2.2 dev "$iface"
 EOF
 sudo chmod +x "$CHROOT/usr/local/sbin/qemu-net"
 
@@ -150,9 +178,13 @@ EOF
 sudo mkdir -p "$CHROOT/etc/systemd/system/multi-user.target.wants"
 sudo ln -sf /etc/systemd/system/qemu-net.service \
   "$CHROOT/etc/systemd/system/multi-user.target.wants/qemu-net.service"
+sudo ln -sf /etc/systemd/system/console-autologin.service \
+  "$CHROOT/etc/systemd/system/multi-user.target.wants/console-autologin.service"
 
 # 停用會搶 CPU / 拖慢開機 / 與除錯無關的噪音服務（用 mask 連到 /dev/null）
-for u in systemd-networkd-wait-online.service \
+# 跳過 udev coldplug（KASAN 下過慢）；/dev 由 devtmpfs 提供，PoC 請以 root 執行
+for u in systemd-udev-trigger.service \
+         systemd-networkd-wait-online.service \
          apt-daily.timer apt-daily-upgrade.timer \
          e2scrub_all.timer e2scrub_reap.service \
          fstrim.timer dpkg-db-backup.timer; do

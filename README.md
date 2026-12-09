@@ -57,6 +57,46 @@ mainline（`torvalds/linux`）**只有** `vX.Y` 與 `vX.Y-rcN` 的 tag，**沒�
 | stable / LTS 點版 | `stable` | `v6.12.93`（填 `6.12.93` 也會自動補 `v`）|
 | 其他 tree | `custom` + `kernel_repo_custom` | 視該 repo 而定 |
 
+## CLI：查詢與觸發 build
+
+兩個工具,先查再送,避免重複 build:
+
+```bash
+# 1) 查：已經 build 好 / 正在 build / 還沒有
+./scripts/check-build.sh 6.12.113
+./scripts/check-build.sh 6.12.113 6.18.57 7.2.11      # 一次多版，輸出表格
+./scripts/check-build.sh --refresh --arch arm64 6.12.113
+
+# 2) 送：預設會先跑上面的檢查，只有「沒有且沒在 build」才真的送出
+./scripts/trigger-build.sh 6.12.113
+./scripts/trigger-build.sh 6.12.113 6.18.57 7.2.11
+./scripts/trigger-build.sh --dry-run 6.12.113          # 只印出會做什麼
+./scripts/trigger-build.sh --force 6.12.113            # 跳過檢查直接送
+```
+
+`trigger-build.sh` **一律 build 三個變體**(kasan / nokasan / symbol),
+並自動判斷 `kernel_source`:`X.Y.Z`(如 `6.12.113`)→ `stable`;
+`X.Y` 或 `X.Y-rcN`(如 `7.3-rc7`)→ `mainline`。用 `--source` 可覆寫。
+
+`check-build.sh` 單一版本時的 exit code,方便串接:
+
+| code | 意義 |
+|------|------|
+| 0  | `BUILT` — 三個變體的 artifact 都在且未過期 |
+| 10 | `BUILDING` — 有排隊中/進行中的 run 正在 build 這一版 |
+| 20 | `MISSING` — 查不到 |
+| 30 | `PARTIAL` — 有 artifact 但不齊,或部分已過期 |
+| 40 | `UNKNOWN` — 有進行中的 run 但看不出版本,**不敢斷言** |
+
+版本比對會忽略開頭的 `v`(`6.12.113` 與 `v6.12.113` 視為同一版)。
+結果快取在 `downloads/.cache/`,預設 600 秒,`--refresh` 可強制更新。
+
+> ⚠ **`run-name` 是「正在 build 哪一版」的唯一依據。**
+> GitHub API 不會暴露 `workflow_dispatch` 的 inputs,而 run 進行中時 log 也取不到,
+> 所以 workflow 必須把版本寫進 `run-name:`。這一行已經加進
+> `.github/workflows/build-kernel.yml`,但**要 commit + push 之後才會生效**
+> ——workflow 是從 GitHub 上的版本執行的。在那之前送出的 run 會被判成 `UNKNOWN`。
+
 ## 三個變體差異
 
 | 變體 | 用途 | 重點設定 |
@@ -146,6 +186,41 @@ x86 在 `--gdb` 下會自動改用 TCG（KVM 的軟體中斷點不可靠）。KA
 輸出會列出每個 run 的編號、狀態、時間與 artifact（`kernel-<arch>-<ref>-<variant>` 及大小），
 挑好後把 run 編號與 variant 餵給 `run-qemu.sh`。快取在 `downloads/.cache/`（已 gitignore）。
 
+### 直接用 syzbot 現成 kernel 重現（免自己 build）
+
+syzbot（syzkaller.appspot.com）每個 bug 都附上建置好的 `bzImage`、`disk image`、
+`config`、C repro。給一個 bug 的 extid 就能抓下來直接開機：
+
+```bash
+# 一步到位：抓 syzbot 資產並開機
+./scripts/run-qemu.sh --syzbot <extid>
+
+# 只下載、不開機
+./scripts/fetch-syzbot.sh --bug <extid> # 或貼完整 bug URL
+./scripts/fetch-syzbot.sh --bug <extid> --with-vmlinux         # 連 vmlinux
+```
+
+資產存到 `downloads/syzbot/<extid>/`（`bzImage`、`disk.raw`、`config`、`repro.c`、
+`info.txt`），已有就重用、`--force` 重抓。syzbot 資產一律為 x86_64，且會過期
+（舊 bug 可能抓不到 image，屆時改用自己 build + 該 bug 的 commit）。
+
+> 這些 kernel 是 syzbot 用 **Clang** 依其 config build 的；想用自己的 GCC 版本重現，
+> 可改走 workflow：`config_base=syzbot` + `kernel_ref=<該 bug 的 commit>`。
+
+### 清理本地快取
+
+下載的 kernel、syzbot 資產、rootfs image 會佔不少空間。用 `clean.sh` 列出並刪除：
+
+```bash
+./scripts/clean.sh              # 列出所有快取 + 大小 + 總計
+./scripts/clean.sh -i           # 互動模式：逐項問要不要刪
+./scripts/clean.sh 1 3          # 刪指定編號（或貼路徑）
+./scripts/clean.sh --all        # 全刪（需確認）
+```
+
+涵蓋 `downloads/`（gh artifact、syzbot 資產、查詢快取）、`images/`（rootfs、
+殘留 chroot）、本機 `linux`/`out`/`build`。root 擁有的檔案（如 chroot）會自動改用 sudo。
+
 ### 只想下載、不開機
 
 `run-qemu.sh` 已內含下載；若只想單獨抓檔，用 `fetch-kernel.sh`：
@@ -202,6 +277,8 @@ configs/symbol.config                # debug info / 符號
 scripts/build-kernel.sh              # 單一變體 build 邏輯
 scripts/list-builds.sh               # 查詢 runs 與 artifact 名稱（本機快取）
 scripts/fetch-kernel.sh              # 用 gh 下載 artifact
+scripts/fetch-syzbot.sh              # 抓 syzbot 現成 kernel+disk+config+repro
+scripts/clean.sh                     # 列出/刪除本地快取（依大小決定）
 scripts/create-image.sh              # 建 Debian rootfs（debootstrap）
 scripts/run-qemu.sh                  # 下載 + 建 rootfs + QEMU 開機（主入口）
 ```

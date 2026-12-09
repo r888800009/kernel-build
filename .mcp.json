@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "qemu": {
+      "command": "python3",
+      "args": ["scripts/qemu-mcp/server.py"]
+    }
+  }
+}

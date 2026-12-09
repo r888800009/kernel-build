@@ -1,5 +1,10 @@
 name: Build Linux Kernel
 
+# run 名稱帶上版本，讓 check-build.sh / trigger-build.sh 能辨識「正在 build 哪一版」。
+# （GitHub API 不暴露 workflow_dispatch 的 inputs，run 進行中時也取不到 log，
+#   所以版本必須寫進 run-name 才查得到。）
+run-name: "kernel ${{ inputs.kernel_ref || 'latest' }} · ${{ inputs.arch }} · ${{ inputs.kernel_source }}"
+
 # 僅手動觸發
 on:
   workflow_dispatch:

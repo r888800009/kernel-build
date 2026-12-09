@@ -10,6 +10,13 @@
 #   ./scripts/run-qemu.sh --run-id 123456 --arch arm64 --variant symbol
 #   ./scripts/run-qemu.sh --kernel ./downloads/.../bzImage --rootfs ./images/x.img
 #
+#   # 直接用 syzbot 現成 kernel+disk 重現（免自己 build）
+#   ./scripts/run-qemu.sh --syzbot <extid>
+#
+#   # 開機太慢？廣譜 config 會開一堆測試用裝置（vivid x64 等），--slim 裁掉以加速
+#   ./scripts/run-qemu.sh --variant kasan --slim     # 省掉約 40s 的 udev coldplug
+#   （提示：KASAN 插樁本身就慢，不需記憶體偵測時改用 --variant nokasan / symbol 會更快）
+#
 #   # 選擇 serial console 自動登入的身分（預設一般使用者）
 #   ./scripts/run-qemu.sh --variant kasan            # 以一般使用者 (user) 登入
 #   ./scripts/run-qemu.sh --variant kasan --root     # 以 root 登入
@@ -30,14 +37,19 @@ RUN_ID=""
 REF=""
 KERNEL=""
 ROOTFS=""
+SYZBOT=""        # --syzbot <extid>：直接抓 syzbot 現成 kernel+disk 來開機
+ROOT_DEV=""      # root 裝置；空=依架構用預設（見下）
 MEM="${MEM:-2G}"
 SMP="${SMP:-2}"
+SMP_EXPLICIT=0  # 使用者是否明確指定 --smp
 DEST="${DEST:-./downloads}"
 IMAGES_DIR="${IMAGES_DIR:-./images}"
 EXTRA_APPEND="${EXTRA_APPEND:-}"
 GDB=0           # --gdb：開 QEMU gdbstub 並在開機前暫停
 GDB_PORT="${GDB_PORT:-1234}"
 NOKASLR=0       # --nokaslr：開機參數加 nokaslr（debug 方便）
+PANIC_ON_WARN=0 # --panic-on-warn：把 WARN/oops 升級成 panic（fuzzing/嚴格重現用）
+SLIM=0          # --slim：裁掉廣譜 config 的「裝置動物園」以大幅加速開機（見下）
 FORCE=0         # --force：強制重新下載 artifact（預設有快取就重用）
 DEVTOOLS=0      # --devtools：建 rootfs 時加裝 gcc/make/libc-dev（編 userspace PoC）
 LOGIN="${LOGIN:-user}"   # serial 自動登入的帳號；--root 改成 root
@@ -52,8 +64,10 @@ while [ $# -gt 0 ]; do
     --ref)      REF="$2"; shift 2 ;;
     --kernel)   KERNEL="$2"; shift 2 ;;
     --rootfs)   ROOTFS="$2"; shift 2 ;;
+    --root-dev) ROOT_DEV="$2"; shift 2 ;;
+    --syzbot)   SYZBOT="$2"; shift 2 ;;
     --mem)      MEM="$2"; shift 2 ;;
-    --smp)      SMP="$2"; shift 2 ;;
+    --smp)      SMP="$2"; SMP_EXPLICIT=1; shift 2 ;;
     --root)     LOGIN="root"; shift ;;
     --user)     LOGIN="$2"; shift 2 ;;
     --force)    FORCE=1; shift ;;
@@ -61,10 +75,29 @@ while [ $# -gt 0 ]; do
     --gdb)      GDB=1; shift ;;
     --gdb-port) GDB_PORT="$2"; shift 2 ;;
     --nokaslr)  NOKASLR=1; shift ;;
+    --panic-on-warn) PANIC_ON_WARN=1; shift ;;
+    --slim)     SLIM=1; shift ;;
     -h|--help)  usage 0 ;;
     *) echo "未知參數: $1" >&2; usage 1 ;;
   esac
 done
+
+# --- 0) syzbot 來源：抓現成 kernel + disk，直接用其檔案 ---
+if [ -n "$SYZBOT" ]; then
+  echo "== 從 syzbot 抓現成資產: $SYZBOT =="
+  SZ_ARGS=(--bug "$SYZBOT")
+  [ "$FORCE" = "1" ] && SZ_ARGS+=(--force)
+  SZDIR="$("$HERE/fetch-syzbot.sh" "${SZ_ARGS[@]}" | tail -1)"
+  KERNEL="$SZDIR/bzImage"
+  ROOTFS="$SZDIR/disk.raw"
+  ARCH="x86_64"   # syzbot 資產為 x86_64
+  [ -z "$ROOT_DEV" ] && ROOT_DEV="/dev/sda1"   # syzbot disk image 有分割表，rootfs 在 sda1
+  # 預設單 CPU：避開 AP bring-up 的良性 topology WARN 被 panic_on_warn=1 升級成 panic
+  if [ "$SMP_EXPLICIT" != "1" ]; then
+    SMP=1
+    echo "== syzbot 模式預設 --smp 1 以避開 topology WARN 誤報（panic）==" >&2
+  fi
+fi
 
 # --- 1) 取得 kernel image ---
 if [ -z "$KERNEL" ]; then
@@ -94,8 +127,21 @@ echo "== rootfs: $ROOTFS  (serial 自動登入帳號: $LOGIN) =="
 
 # --- 3) 組 QEMU 指令 ---
 [ "$NOKASLR" = "1" ] && EXTRA_APPEND="nokaslr $EXTRA_APPEND"
-# login=<user> 由 guest 的 set-autologin 讀取，決定 serial console 自動登入哪個帳號
-COMMON_APPEND="login=$LOGIN earlyprintk=serial net.ifnames=0 oops=panic panic_on_warn=1 panic=-1 $EXTRA_APPEND"
+# login=<user> 由 guest 的 getty wrapper 讀取，決定 serial console 自動登入哪個帳號。
+# 預設附加 panic_on_warn=0 蓋掉 CONFIG_CMDLINE 內建的 =1（-append 在後、last-wins），
+# 避免良性開機 WARN 在 SMP 下升級成 panic；--panic-on-warn 再蓋回 =1。
+# --syzbot 保留內建的 =1 以忠實重現。
+if [ "$PANIC_ON_WARN" = "1" ]; then
+  EXTRA_APPEND="oops=panic panic_on_warn=1 panic=-1 $EXTRA_APPEND"
+elif [ -z "$SYZBOT" ]; then
+  EXTRA_APPEND="panic_on_warn=0 $EXTRA_APPEND"
+fi
+# --slim：把 CONFIG_CMDLINE 內的測試裝置數量（vivid/dummy_hcd/netrom/rose/nbd…）壓到最小以加速開機
+#   （-append last-wins）。要重現這些子系統的 bug 時別用。
+if [ "$SLIM" = "1" ]; then
+  EXTRA_APPEND="vivid.n_devs=1 vivid.multiplanar=1 dummy_hcd.num=1 netrom.nr_ndevs=1 rose.rose_ndevs=1 nbds_max=1 comedi.comedi_num_legacy_minors=0 $EXTRA_APPEND"
+fi
+COMMON_APPEND="login=$LOGIN earlyprintk=serial net.ifnames=0 $EXTRA_APPEND"
 NET="user,id=net0"
 
 # gdb 模式：開 gdbstub 並在第一道指令前暫停（-S），等 gdb 連入後 continue 才開機
@@ -120,7 +166,7 @@ case "$ARCH" in
     QARGS=(
       "${ACCEL[@]}" -m "$MEM" -smp "$SMP"
       -kernel "$KERNEL"
-      -append "console=ttyS0 root=/dev/sda rw $COMMON_APPEND"
+      -append "console=ttyS0 root=${ROOT_DEV:-/dev/sda} rw $COMMON_APPEND"
       -drive file="$ROOTFS",format=raw,if=ide
       -netdev "$NET" -device e1000,netdev=net0
       -nographic -no-reboot
@@ -131,7 +177,7 @@ case "$ARCH" in
     QARGS=(
       -machine virt -cpu cortex-a57 -m "$MEM" -smp "$SMP"
       -kernel "$KERNEL"
-      -append "console=ttyAMA0 root=/dev/vda rw $COMMON_APPEND"
+      -append "console=ttyAMA0 root=${ROOT_DEV:-/dev/vda} rw $COMMON_APPEND"
       -drive file="$ROOTFS",format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0
       -netdev "$NET" -device virtio-net-device,netdev=net0
       -nographic -no-reboot
@@ -142,7 +188,7 @@ case "$ARCH" in
     QARGS=(
       -machine virt -m "$MEM" -smp "$SMP"
       -kernel "$KERNEL"
-      -append "console=ttyS0 root=/dev/vda rw $COMMON_APPEND"
+      -append "console=ttyS0 root=${ROOT_DEV:-/dev/vda} rw $COMMON_APPEND"
       -drive file="$ROOTFS",format=raw,if=none,id=hd0 -device virtio-blk-device,drive=hd0
       -netdev "$NET" -device virtio-net-device,netdev=net0
       -nographic -no-reboot
